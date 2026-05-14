@@ -8,3 +8,5 @@ DerivedData/
 *.orig
 *.sqlite
 *.xcresult
+*.sqlite*
+sqlitedata_icloud*

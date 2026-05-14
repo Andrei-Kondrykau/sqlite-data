@@ -1205,6 +1205,31 @@
           if let parentRecordName = metadata.parentRecordName,
             !privateTables.contains(where: { $0.base.tableName == metadata.recordType })
           {
+            // `action: .none` is the ONLY value CloudKit permits on the
+            // `CKRecord.parent` slot. Apple's setter raises
+            // `NSInternalInconsistencyException: 'Parent references must
+            // be CKReferenceActionNone'` for any other value (see
+            // `CKRecord.h:324` — "The reference must use the
+            // `CKRecord/ReferenceAction/none` action or CloudKit throws
+            // an exception").
+            //
+            // IMPORTANT: the parent slot does NOT trigger server-side
+            // delete cascade. Per `CKReference.h:20`:
+            //   "CKReferenceActionNone — Deleting a parent record
+            //    doesn't delete that record's children."
+            // The parent slot exists for record-hierarchy + sharing
+            // propagation (see `CKRecord.h:315`), not for cascade
+            // deletion. Cascade is achieved by:
+            //   1. Local SQLite `ON DELETE CASCADE` triggers fire when
+            //      the parent's remote-delete event is applied locally
+            //      (via `handleFetchedRecordZoneChanges`).
+            //   2. SQLiteData then emits an explicit `.deleteRecord` CK
+            //      op for each cascaded child through the normal sync
+            //      path.
+            // Do not change this line to `.deleteSelf`; for server-side
+            // cascade you would need a regular reference field
+            // `record["fk"] = CKRecord.Reference(..., action: .deleteSelf)`,
+            // which the engine does not currently emit.
             record.parent = CKRecord.Reference(
               recordID: CKRecord.ID(
                 recordName: parentRecordName,
@@ -1707,15 +1732,74 @@
               try $_isSynchronizingChanges.withValue(false) {
                 switch foreignKey.onDelete {
                 case .cascade:
-                  try T
-                    .where { #sql("\($0.primaryKey) = \(bind: recordPrimaryKey)") }
-                    .delete()
-                    .execute(db)
+                  // FIX: a `.referenceViolation` returned for a SAVE with
+                  // FK ON DELETE CASCADE is ambiguous:
+                  //   (a) the parent record was deleted on the server
+                  //       (true cascade intent), OR
+                  //   (b) the parent exists locally but has not been
+                  //       pushed yet (timing race — bulk push after a
+                  //       zone reset, first sync on a fresh device,
+                  //       Hard Reset of the CloudKit zone).
+                  // The error response cannot distinguish (a) from (b).
+                  // The previous behaviour hard-deleted the local row
+                  // via `T.where { ... }.delete().execute(db)`, which
+                  // bypassed the metadata write-hook (we're inside
+                  // `$_isSynchronizingChanges.withValue(false)`) and
+                  // therefore wiped data with no `_isDeleted=1`
+                  // tombstone trail. On (b) that is silent data loss.
+                  //
+                  // Repro: production Thrust user lost 374 transactions
+                  // from a single account after Hard Reset + restore +
+                  // force-touch. Forensic detail in PR description.
+                  //
+                  // Correct behaviour for CASCADE specifically: enqueue
+                  // the record as unsynced and drop the immediate
+                  // pending save. On the next sync cycle, the
+                  // unsynced-records loop (see line ~1532-1582) calls
+                  // `database.records(for:)` to refetch:
+                  //   (a) Server returns `.unknownItem` (record was
+                  //       never on server, or zone was reset): the
+                  //       UnsyncedRecordID is cleared, the local row is
+                  //       preserved untouched. On the NEXT push attempt
+                  //       (next mutation or scenePhase wake) the parent
+                  //       will have a chance to be pushed before this
+                  //       child, and the save succeeds. This is the
+                  //       common case for the Hard-Reset / fresh-zone
+                  //       bulk-push race.
+                  //   (b) Server returns `.success(record)` (the record
+                  //       still exists server-side but the FK target is
+                  //       gone): `upsertFromServerRecord` writes the
+                  //       server's state back to local — note that
+                  //       this OVERWRITES any local edit made after the
+                  //       parent was deleted server-side. This is a
+                  //       known semantic for the rare "user re-parents
+                  //       a child to a parent that another device just
+                  //       deleted" race. Outcome: the local edit is
+                  //       reverted but the row is preserved (vs. the
+                  //       previous behaviour which destroyed the row
+                  //       entirely).
+                  //   (c) Server later delivers the parent's
+                  //       remote-delete event: SQLite `ON DELETE
+                  //       CASCADE` triggers fire on the local row, the
+                  //       UnsyncedRecordID is cleared on the next
+                  //       cycle, and the engine emits an explicit
+                  //       `.deleteRecord` CK op for this child through
+                  //       the normal sync path.
+                  //
+                  // Same retry pattern as `failedRecordDeletes`
+                  // `.referenceViolation` branch below.
+                  try UnsyncedRecordID.insert {
+                    UnsyncedRecordID(recordID: failedRecord.recordID)
+                  } onConflictDoUpdate: { _ in
+                  }
+                  .execute(db)
                 case .restrict:
                   preconditionFailure(
                     "'RESTRICT' foreign key actions not supported for parent relationships."
                   )
                 case .setDefault:
+                  // Unchanged from v1.6.0 baseline: local repair, FK
+                  // semantic preserved regardless of server state.
                   guard
                     let recordType = try RecordType.find(T.tableName).fetchOne(db),
                     let columnInfo = recordType.tableInfo.first(where: {
@@ -1733,6 +1817,8 @@
                   .execute(db)
                   break
                 case .setNull:
+                  // Unchanged from v1.6.0 baseline: local repair, FK
+                  // semantic preserved regardless of server state.
                   try #sql(
                     """
                     UPDATE \(T.self)
@@ -1751,6 +1837,16 @@
           }
           await withErrorReporting(.sqliteDataCloudKitFailure) {
             try await open(table)
+          }
+          // Drop the immediate pending change ONLY for the CASCADE retry
+          // path. For `.setNull` / `.setDefault`, the local row has been
+          // repaired in-place; the metadata-hook bypass above prevents
+          // re-dirtying, so CKSyncEngine will not re-push until the user
+          // modifies the row again — same as the v1.6.0 baseline.
+          if foreignKey.onDelete == .cascade {
+            syncEngine.state.remove(
+              pendingRecordZoneChanges: [.saveRecord(failedRecord.recordID)]
+            )
           }
 
         case .permissionFailure:
