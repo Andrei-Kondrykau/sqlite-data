@@ -712,16 +712,39 @@
               .select(\._lastKnownServerRecordAllFields)
               .fetchAll(db)
           }
+          // Build every UPDATE first, then execute in a few chunked write
+          // transactions instead of one transaction PER RECORD. Each commit
+          // re-runs every GRDB ValueObservation in the host app (all of its
+          // @FetchAll subscriptions), so the per-record shape made this
+          // reconcile O(records x observers x observed rows): on a ~4k-row
+          // table it burned 90+ s of CPU per attempt, drove the device to
+          // thermalState .serious, and - because the schema fingerprint is
+          // cached only after the whole start() closure succeeds - restarted
+          // from zero on every app foreground (Thrust field incident
+          // 2026-08-27). Chunking keeps individual transactions bounded.
+          var queries: [QueryFragment] = []
+          queries.reserveCapacity(lastKnownServerRecords.count)
           for case .some(let lastKnownServerRecord) in lastKnownServerRecords {
-            let query = try await updateQuery(
-              for: table,
-              record: lastKnownServerRecord,
-              columnNames: T.TableColumns.writableColumns.map(\.name),
-              changedColumnNames: changedColumns
+            try await queries.append(
+              updateQuery(
+                for: table,
+                record: lastKnownServerRecord,
+                columnNames: T.TableColumns.writableColumns.map(\.name),
+                changedColumnNames: changedColumns
+              )
             )
+          }
+          let chunkSize = 400
+          var index = queries.startIndex
+          while index < queries.endIndex {
+            let end = min(index + chunkSize, queries.endIndex)
+            let chunk = queries[index..<end]
             try await userDatabase.write { db in
-              try #sql(query).execute(db)
+              for query in chunk {
+                try #sql(query).execute(db)
+              }
             }
+            index = end
           }
         }
         try await open(table)
