@@ -124,6 +124,17 @@ struct FetchKey<Value: Sendable>: SharedReaderKey {
       }
     }
 
+    // ValueObservation's region tracking fires on ANY write to a tracked
+    // table, even when this request's result is byte-identical — every such
+    // no-op emission publishes through `@Shared`, invalidates every SwiftUI
+    // view holding this key, and re-runs their bodies on the main thread.
+    // Skip re-emissions equal to the previously delivered value. The
+    // comparison runs where GRDB delivers (its reducing queue, off-main) for
+    // `Value`s that are `Equatable`; non-`Equatable` values pass through
+    // unchanged. The first emission always passes (`last` starts nil), and an
+    // error resets the memo so a recovery value is always re-delivered.
+    let dedup = DeduplicatingYield(subscriber: subscriber)
+
     let scheduler: any ValueObservationScheduler = scheduler ?? ImmediateScheduler()
     #if canImport(Combine)
       let dropFirst =
@@ -136,16 +147,16 @@ struct FetchKey<Value: Sendable>: SharedReaderKey {
         .sink { completion in
           switch completion {
           case .failure(let error):
-            subscriber.yield(throwing: error)
+            dedup.yield(throwing: error)
           case .finished:
             break
           }
         } receiveValue: { newValue in
           switch newValue {
           case .success(let value):
-            subscriber.yield(value)
+            dedup.yield(value)
           case .failure(let error):
-            subscriber.yield(throwing: error)
+            dedup.yield(throwing: error)
           }
         }
       return SharedSubscription {
@@ -153,19 +164,54 @@ struct FetchKey<Value: Sendable>: SharedReaderKey {
       }
     #else
       let cancellable = observation.start(in: database, scheduling: scheduler) { error in
-        subscriber.yield(throwing: error)
+        dedup.yield(throwing: error)
       } onChange: { newValue in
         switch newValue {
         case .success(let value):
-          subscriber.yield(value)
+          dedup.yield(value)
         case .failure(let error):
-          subscriber.yield(throwing: error)
+          dedup.yield(throwing: error)
         }
       }
       return SharedSubscription {
         cancellable.cancel()
       }
     #endif
+  }
+
+  /// Serializes value delivery behind a lock and drops emissions equal to the
+  /// last delivered value. See the comment at the use site in `subscribe`.
+  private final class DeduplicatingYield: @unchecked Sendable {
+    private let subscriber: SharedSubscriber<Value>
+    private let lock = NSLock()
+    private var last: Value?
+
+    init(subscriber: SharedSubscriber<Value>) {
+      self.subscriber = subscriber
+    }
+
+    func yield(_ value: Value) {
+      lock.lock()
+      if let last, isEqual(last, value) {
+        lock.unlock()
+        return
+      }
+      last = value
+      lock.unlock()
+      subscriber.yield(value)
+    }
+
+    func yield(throwing error: any Error) {
+      lock.lock()
+      last = nil
+      lock.unlock()
+      subscriber.yield(throwing: error)
+    }
+
+    private func isEqual(_ lhs: Value, _ rhs: Value) -> Bool {
+      guard let lhs = lhs as? any Equatable else { return false }
+      return lhs.isEqual(to: rhs)
+    }
   }
 }
 
@@ -189,6 +235,15 @@ struct FetchKeyID: Hashable {
 
 public struct NotFound: Error {
   public init() {}
+}
+
+extension Equatable {
+  /// Opens the existential so `any Equatable` values can be compared against
+  /// an untyped counterpart (used by `FetchKey.DeduplicatingYield`).
+  fileprivate func isEqual(to other: Any) -> Bool {
+    guard let other = other as? Self else { return false }
+    return self == other
+  }
 }
 
 private struct ImmediateScheduler: ValueObservationScheduler, Hashable {
