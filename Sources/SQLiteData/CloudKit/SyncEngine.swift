@@ -1744,10 +1744,39 @@
         case .referenceViolation:
           guard
             let recordPrimaryKey = failedRecord.recordID.recordPrimaryKey,
-            let table = tablesByName[failedRecord.recordType],
+            let table = tablesByName[failedRecord.recordType]
+          else {
+            continue
+          }
+          guard
             foreignKeysByTableName[table.base.tableName]?.count == 1,
             let foreignKey = foreignKeysByTableName[table.base.tableName]?.first
           else {
+            // Multi-FK table (Thrust `transactions` carries ~9 foreign
+            // keys): the CK error cannot attribute the violation to one
+            // FK, so the per-action repairs below are unusable — but the
+            // FK-agnostic unsynced-refetch retry (the CASCADE remedy) is
+            // safe for ANY table: enqueue for `records(for:)`
+            // verification, drop the immediate save, and resolve on the
+            // next cycle per the (a)/(b)/(c) semantics documented below.
+            // Previous behaviour was a bare `continue`: the record was
+            // silently dropped from the pending queue with NO repair
+            // path — permanent per-record loss on the highest-FK table
+            // in the schema (shared-sync audit 2026-08-28, finding #10).
+            await withErrorReporting(.sqliteDataCloudKitFailure) {
+              try await userDatabase.write { db in
+                try $_isSynchronizingChanges.withValue(false) {
+                  try UnsyncedRecordID.insert {
+                    UnsyncedRecordID(recordID: failedRecord.recordID)
+                  } onConflictDoUpdate: { _ in
+                  }
+                  .execute(db)
+                }
+              }
+            }
+            syncEngine.state.remove(
+              pendingRecordZoneChanges: [.saveRecord(failedRecord.recordID)]
+            )
             continue
           }
           func open<T>(_: some SynchronizableTable<T>) async throws {
